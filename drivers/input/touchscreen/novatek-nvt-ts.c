@@ -15,6 +15,7 @@
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/module.h>
+#include <linux/pm_wakeup.h>
 #include <linux/unaligned.h>
 
 #define NVT_TS_TOUCH_START		0x00
@@ -39,6 +40,18 @@
 #define NVT_TS_TOUCH_NEW		1
 #define NVT_TS_TOUCH_UPDATE		2
 #define NVT_TS_TOUCH_RELEASE		3
+
+#define NVT_TS_HOST_CMD			0x50
+#define NVT_TS_CMD_GESTURE_MODE		0x13
+
+/*
+ * In gesture mode the first byte of a report holds the gesture id where a
+ * touch report has the slot; id 30 is a function page with the gesture id
+ * in the third byte.
+ */
+#define NVT_TS_GESTURE_DOUBLE_TAP	15
+#define NVT_TS_GESTURE_FUNCPAGE		30
+#define NVT_TS_FUNCPAGE_GESTURE		1
 
 static const int nvt_ts_irq_type[4] = {
 	IRQF_TRIGGER_RISING,
@@ -66,6 +79,14 @@ struct nvt_ts_data {
 	struct drm_panel_follower panel_follower;
 	bool is_panel_follower;
 	bool running;
+	/*
+	 * In panel follower mode with wakeup enabled, the controller is left
+	 * in its wakeup gesture mode while the panel is off: it reports a
+	 * double tap as KEY_POWER, which the desktop takes as a request to
+	 * turn the display on.
+	 */
+	bool gesture_mode;
+	bool gesture_irq_disabled;	/* in system sleep, see nvt_ts_suspend() */
 };
 
 static int nvt_ts_read_data(struct i2c_client *client, u8 reg, u8 *data, int count)
@@ -94,6 +115,52 @@ static int nvt_ts_read_data(struct i2c_client *client, u8 reg, u8 *data, int cou
 	return 0;
 }
 
+static int nvt_ts_write_cmd(struct i2c_client *client, u8 cmd)
+{
+	u8 buf[2] = { NVT_TS_HOST_CMD, cmd };
+	int ret;
+
+	ret = i2c_master_send(client, buf, sizeof(buf));
+	if (ret != sizeof(buf)) {
+		dev_err(&client->dev, "Error writing command 0x%02x: %d\n", cmd, ret);
+		return (ret < 0) ? ret : -EIO;
+	}
+
+	return 0;
+}
+
+static void nvt_ts_report_gesture(struct nvt_ts_data *data)
+{
+	struct device *dev = &data->client->dev;
+	u8 *buf = data->buf;
+	int error, id;
+
+	error = nvt_ts_read_data(data->client, NVT_TS_TOUCH_START, buf,
+				 data->max_touches * NVT_TS_TOUCH_SIZE);
+	if (error)
+		return;
+
+	id = buf[0] >> NVT_TS_TOUCH_SLOT_SHIFT;
+	if (id == NVT_TS_GESTURE_FUNCPAGE && buf[1] == NVT_TS_FUNCPAGE_GESTURE)
+		id = buf[2];
+
+	if (id != NVT_TS_GESTURE_DOUBLE_TAP) {
+		dev_dbg(dev, "ignoring gesture %d\n", id);
+		return;
+	}
+
+	if (!device_may_wakeup(dev))
+		return;
+
+	/* Also aborts a system suspend in progress */
+	pm_wakeup_event(dev, 0);
+
+	input_report_key(data->input, KEY_POWER, 1);
+	input_sync(data->input);
+	input_report_key(data->input, KEY_POWER, 0);
+	input_sync(data->input);
+}
+
 static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
 {
 	struct nvt_ts_data *data = dev_id;
@@ -104,6 +171,11 @@ static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
 
 	if (!data->input)
 		return IRQ_HANDLED;
+
+	if (data->gesture_mode) {
+		nvt_ts_report_gesture(data);
+		return IRQ_HANDLED;
+	}
 
 	error = nvt_ts_read_data(data->client, NVT_TS_TOUCH_START, data->buf,
 				 data->max_touches * NVT_TS_TOUCH_SIZE);
@@ -180,18 +252,65 @@ static void nvt_ts_stop(struct input_dev *dev)
 		return;
 
 	disable_irq(data->client->irq);
+	data->gesture_mode = false;
 	gpiod_set_value_cansleep(data->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(data->regulators), data->regulators);
 
 	data->running = false;
 }
 
+/*
+ * Called with input->mutex held before the panel is turned off. Returns true
+ * if the controller is in its wakeup gesture mode and needs the panel to keep
+ * it powered.
+ */
+static bool nvt_ts_enter_gesture_mode(struct nvt_ts_data *data)
+{
+	struct i2c_client *client = data->client;
+	int error;
+
+	if (!data->running || !device_may_wakeup(&client->dev))
+		return false;
+
+	disable_irq(client->irq);
+
+	error = nvt_ts_write_cmd(client, NVT_TS_CMD_GESTURE_MODE);
+	if (!error) {
+		data->gesture_mode = true;
+		/* Release the contacts of the last report */
+		input_mt_sync_frame(data->input);
+		input_sync(data->input);
+	}
+
+	enable_irq(client->irq);
+
+	return data->gesture_mode;
+}
+
 static int nvt_ts_suspend(struct device *dev)
 {
 	struct nvt_ts_data *data = i2c_get_clientdata(to_i2c_client(dev));
 
-	if (data->is_panel_follower)
+	if (data->is_panel_follower) {
+		if (!data->input)
+			return 0;
+
+		guard(mutex)(&data->input->mutex);
+
+		/*
+		 * The panel is off. In gesture mode the interrupt stays a
+		 * wakeup source (wakeup-source in DT, armed by the PM core);
+		 * a gesture that wakes the system is handled when the
+		 * interrupt is enabled again in nvt_ts_resume(), after the
+		 * i2c bus has resumed.
+		 */
+		if (data->gesture_mode) {
+			disable_irq(data->client->irq);
+			data->gesture_irq_disabled = true;
+		}
+
 		return 0;
+	}
 
 	guard(mutex)(&data->input->mutex);
 
@@ -205,8 +324,19 @@ static int nvt_ts_resume(struct device *dev)
 {
 	struct nvt_ts_data *data = i2c_get_clientdata(to_i2c_client(dev));
 
-	if (data->is_panel_follower)
+	if (data->is_panel_follower) {
+		if (!data->input)
+			return 0;
+
+		guard(mutex)(&data->input->mutex);
+
+		if (data->gesture_irq_disabled) {
+			data->gesture_irq_disabled = false;
+			enable_irq(data->client->irq);
+		}
+
 		return 0;
+	}
 
 	guard(mutex)(&data->input->mutex);
 
@@ -291,6 +421,9 @@ static int nvt_ts_initial_power_on_and_register_inputdev(struct nvt_ts_data *dat
 	input->open = nvt_ts_start;
 	input->close = nvt_ts_stop;
 
+	if (data->is_panel_follower && device_can_wakeup(dev))
+		input_set_capability(input, EV_KEY, KEY_POWER);
+
 	input_set_abs_params(input, ABS_MT_POSITION_X, 0, width - 1, 0, 0);
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, height - 1, 0, 0);
 	touchscreen_parse_properties(input, true, &data->prop);
@@ -326,7 +459,6 @@ static int on_novatek_panel_prepared(struct drm_panel_follower *follower)
 {
 	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data, panel_follower);
 	int ret;
-	dev_info(&data->client->dev, "%s\n", __func__); // REMOVEME
 
 	/* Is this the first power on? */
 	if (!data->input) {
@@ -337,6 +469,14 @@ static int on_novatek_panel_prepared(struct drm_panel_follower *follower)
 
 	guard(mutex)(&data->input->mutex);
 
+	/* The panel has reset the controller, it is back in normal mode */
+	if (data->gesture_mode) {
+		disable_irq(data->client->irq);
+		data->gesture_mode = false;
+		enable_irq(data->client->irq);
+		return 0;
+	}
+
 	if (input_device_enabled(data->input))
 		nvt_ts_start(data->input);
 
@@ -346,11 +486,17 @@ static int on_novatek_panel_prepared(struct drm_panel_follower *follower)
 static int on_novatek_panel_unpreparing(struct drm_panel_follower *follower)
 {
 	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data, panel_follower);
-	dev_info(&data->client->dev, "%s\n", __func__); // REMOVEME
+
+	follower->keep_powered = false;
+
+	/* The first power on failed */
+	if (!data->input)
+		return 0;
 
 	guard(mutex)(&data->input->mutex);
 
-	if (input_device_enabled(data->input))
+	follower->keep_powered = nvt_ts_enter_gesture_mode(data);
+	if (!follower->keep_powered)
 		nvt_ts_stop(data->input);
 
 	return 0;
@@ -367,6 +513,7 @@ static int nvt_ts_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct nvt_ts_data *data;
+	int error;
 
 	if (!client->irq) {
 		dev_err(dev, "Error no irq specified\n");
@@ -386,7 +533,9 @@ static int nvt_ts_probe(struct i2c_client *client)
 		dev_info(dev, "probing in follower mode\n"); // REMOVEME
 		data->is_panel_follower = true;
 		data->panel_follower.funcs = &nvt_ts_follower_funcs;
-		drm_panel_add_follower(dev, &data->panel_follower);
+		error = drm_panel_add_follower(dev, &data->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error, "failed to follow the panel\n");
 		/*
 		 * In this mode, we can't do anything more at this moment.
 		 * Need to wait for callbacks from panel.
@@ -402,8 +551,11 @@ static void nvt_ts_remove(struct i2c_client *client)
 {
 	struct nvt_ts_data *data = i2c_get_clientdata(client);
 
-	if (data->is_panel_follower)
+	if (data->is_panel_follower) {
+		/* No gesture mode on the way out */
+		device_wakeup_disable(&client->dev);
 		drm_panel_remove_follower(&data->panel_follower);
+	}
 }
 
 static const struct nvt_ts_i2c_chip_data nvt_nt11205_ts_data = {
