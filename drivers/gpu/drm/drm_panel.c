@@ -687,6 +687,34 @@ int devm_drm_panel_add_follower(struct device *follower_dev,
 }
 EXPORT_SYMBOL(devm_drm_panel_add_follower);
 
+/**
+ * drm_panel_followers_keep_powered() - Check whether a follower needs power
+ * @panel: DRM panel
+ *
+ * A follower that is part of the panel's controller (the touchscreen of a
+ * touch and display driver IC, detecting wakeup gestures while the display is
+ * off) sets &drm_panel_follower.keep_powered in its panel_unpreparing()
+ * callback. Panels that support this call this function in their unprepare()
+ * callback, which runs after the followers' panel_unpreparing() callbacks, and
+ * leave the controller in its sleep mode with its supplies on and its reset
+ * deasserted if it returns true. Their next prepare() has to account for that.
+ *
+ * Return: true if a follower of @panel needs the panel to stay powered.
+ */
+bool drm_panel_followers_keep_powered(struct drm_panel *panel)
+{
+	struct drm_panel_follower *follower;
+
+	lockdep_assert_held(&panel->follower_lock);
+
+	list_for_each_entry(follower, &panel->followers, list)
+		if (follower->keep_powered)
+			return true;
+
+	return false;
+}
+EXPORT_SYMBOL(drm_panel_followers_keep_powered);
+
 #if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
 /**
  * drm_panel_of_backlight - use backlight device node for backlight

@@ -197,6 +197,18 @@ struct drm_panel_follower {
 	 * The panel we're dependent on; set by drm_panel_add_follower().
 	 */
 	struct drm_panel *panel;
+
+	/**
+	 * @keep_powered:
+	 *
+	 * Set by a follower that is part of the panel's controller, such as
+	 * the touchscreen of a touch and display driver IC (TDDI) that detects
+	 * wakeup gestures while the display is off, in its panel_unpreparing()
+	 * callback when it needs the controller powered and out of reset until
+	 * the panel is prepared again. Panels that support this check
+	 * drm_panel_followers_keep_powered() in their unprepare() callback.
+	 */
+	bool keep_powered;
 };
 
 /**
@@ -351,6 +363,7 @@ int drm_panel_add_follower(struct device *follower_dev,
 void drm_panel_remove_follower(struct drm_panel_follower *follower);
 int devm_drm_panel_add_follower(struct device *follower_dev,
 				struct drm_panel_follower *follower);
+bool drm_panel_followers_keep_powered(struct drm_panel *panel);
 #else
 static inline bool drm_is_panel_follower(struct device *dev)
 {
@@ -368,6 +381,11 @@ static inline int devm_drm_panel_add_follower(struct device *follower_dev,
 					      struct drm_panel_follower *follower)
 {
 	return -ENODEV;
+}
+
+static inline bool drm_panel_followers_keep_powered(struct drm_panel *panel)
+{
+	return false;
 }
 #endif
 
