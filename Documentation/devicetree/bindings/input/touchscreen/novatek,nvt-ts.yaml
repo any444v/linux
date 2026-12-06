@@ -30,6 +30,16 @@ properties:
   vcc-supply: true
   iovcc-supply: true
 
+  panel:
+    description:
+      The panel driven by the same controller (touch and display driver IC,
+      NT36672A). The touchscreen is then powered on and off with the panel.
+
+  wakeup-source:
+    description:
+      With a panel, the controller is left in its wakeup gesture mode while
+      the panel is off and a double tap wakes the system.
+
 required:
   - compatible
   - reg
