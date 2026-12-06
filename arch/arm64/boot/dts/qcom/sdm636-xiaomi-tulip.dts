@@ -160,6 +160,21 @@
 	memory-region = <&zap_shader_region>;
 };
 
+/*
+ * Overclock, for testing: speed bin 90 (opp-supported-hw bit 2) is rated for 430 MHz,
+ * as in the vendor kernel; let it use the 465 and 588 MHz of the higher bins too.
+ * The GPU supply is not described (dummy vdd): its voltage does not follow the frequency.
+ */
+&gpu_sdm660_opp_table {
+	opp-465000000 {
+		opp-supported-hw = <0x7c>;
+	};
+
+	opp-588000000 {
+		opp-supported-hw = <0x74>;
+	};
+};
+
 &apc_cprh {
 	status = "okay";
 };
