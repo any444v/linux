@@ -165,7 +165,7 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 		return;
 	}
 
-	msm_devfreq_profile.initial_freq = gpu->fast_rate;
+	msm_devfreq_profile.initial_freq = msm_gpu_start_rate(gpu);
 
 	/*
 	 * Don't set the freq_table or max_state and let devfreq build the table

@@ -701,6 +701,7 @@ static inline void gpu_write64(struct msm_gpu *gpu, u32 reg, u64 val)
 	writel(upper_32_bits(val), gpu->mmio + ((reg + 1) << 2));
 }
 
+unsigned long msm_gpu_start_rate(struct msm_gpu *gpu);
 int msm_gpu_pm_suspend(struct msm_gpu *gpu);
 int msm_gpu_pm_resume(struct msm_gpu *gpu);
 

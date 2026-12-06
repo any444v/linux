@@ -56,10 +56,25 @@ static int disable_pwrrail(struct msm_gpu *gpu)
 	return 0;
 }
 
+/*
+ * Testing an overclock: the GPU is powered up (and devfreq starts) at no more than this,
+ * in Hz; 0 for no cap. Read at every power up, so it can be changed at run time.
+ */
+static uint boot_rate_cap = 430000000;
+MODULE_PARM_DESC(boot_rate_cap, "Highest GPU rate to power up at, Hz (0: the fastest OPP)");
+module_param(boot_rate_cap, uint, 0600);
+
+unsigned long msm_gpu_start_rate(struct msm_gpu *gpu)
+{
+	if (boot_rate_cap && gpu->fast_rate > boot_rate_cap)
+		return boot_rate_cap;
+	return gpu->fast_rate;
+}
+
 static int enable_clk(struct msm_gpu *gpu)
 {
 	if (gpu->core_clk && gpu->fast_rate)
-		dev_pm_opp_set_rate(&gpu->pdev->dev, gpu->fast_rate);
+		dev_pm_opp_set_rate(&gpu->pdev->dev, msm_gpu_start_rate(gpu));
 
 	/* Set the RBBM timer rate to 19.2Mhz */
 	if (gpu->rbbmtimer_clk)
