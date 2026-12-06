@@ -178,6 +178,9 @@
 		reset-gpios = <&tlmm 66 GPIO_ACTIVE_LOW>;
 		touchscreen-size-x = <1080>;
 		touchscreen-size-y = <2280>;
+		/* Part of the panel's NT36672A: powered with it, double tap to wake */
+		panel = <&panel>;
+		wakeup-source;
 	};
 };
 
