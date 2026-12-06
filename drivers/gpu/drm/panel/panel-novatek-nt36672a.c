@@ -63,6 +63,13 @@ struct nt36672a_panel {
 	struct regulator_bulk_data supplies[ARRAY_SIZE(nt36672a_regulator_names)];
 
 	struct gpio_desc *reset_gpio;
+
+	/*
+	 * Left in sleep mode with its supplies on and its reset deasserted
+	 * by unprepare() for a follower (the touchscreen part of the
+	 * controller, detecting wakeup gestures).
+	 */
+	bool kept_powered;
 };
 
 static inline struct nt36672a_panel *to_nt36672a_panel(struct drm_panel *panel)
@@ -105,6 +112,15 @@ static int nt36672a_panel_unprepare(struct drm_panel *panel)
 	/* 0x3C = 60ms delay */
 	msleep(60);
 
+	/*
+	 * The touchscreen of the controller keeps working in sleep mode as
+	 * long as the controller is powered and not in reset.
+	 */
+	if (drm_panel_followers_keep_powered(panel)) {
+		pinfo->kept_powered = true;
+		return 0;
+	}
+
 	nt36672a_panel_power_off(panel);
 
 	return 0;
@@ -114,9 +130,15 @@ static int nt36672a_panel_power_on(struct nt36672a_panel *pinfo)
 {
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
-	if (ret < 0)
-		return ret;
+	/* Still powered after unprepare(): the reset below restarts it */
+	if (pinfo->kept_powered) {
+		pinfo->kept_powered = false;
+	} else {
+		ret = regulator_bulk_enable(ARRAY_SIZE(pinfo->supplies),
+					    pinfo->supplies);
+		if (ret < 0)
+			return ret;
+	}
 
 	/*
 	 * As per downstream kernel, Reset sequence of Tianma FHD panel requires the panel to
@@ -970,6 +992,11 @@ static void nt36672a_panel_remove(struct mipi_dsi_device *dsi)
 	err = mipi_dsi_detach(dsi);
 	if (err < 0)
 		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", err);
+
+	if (pinfo->kept_powered) {
+		pinfo->kept_powered = false;
+		nt36672a_panel_power_off(&pinfo->base);
+	}
 
 	drm_panel_remove(&pinfo->base);
 }
