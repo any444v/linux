@@ -392,6 +392,21 @@ static void bam_resume(struct ipa_dma *bam)
 	/* No-op for now */
 }
 
+/* The poll work runs on a workqueue that is not frozen for system suspend.
+ * Once the IPA has dropped its clock and interconnect votes, a BAM register
+ * read in bam_chan_process_done() ends in a synchronous external abort or
+ * stalls the bus, so stop polling until the IPA is resumed.
+ */
+static void bam_system_suspend(struct ipa_dma *bam)
+{
+	cancel_delayed_work_sync(&bam->poll_work);
+}
+
+static void bam_system_resume(struct ipa_dma *bam)
+{
+	schedule_delayed_work(&bam->poll_work, msecs_to_jiffies(BAM_POLL_MS));
+}
+
 static void bam_trans_callback(void *arg)
 {
 	struct ipa_trans *trans = arg;
@@ -524,6 +539,8 @@ int bam_init(struct ipa_dma *bam, struct platform_device *pdev,
 	bam->exit = bam_exit;
 	bam->suspend = bam_suspend;
 	bam->resume = bam_resume;
+	bam->system_suspend = bam_system_suspend;
+	bam->system_resume = bam_system_resume;
 	bam->channel_tre_max = bam_channel_tre_max;
 	bam->channel_start = bam_channel_start;
 	bam->channel_stop = bam_channel_stop;

@@ -157,6 +157,7 @@ static int ipa_runtime_resume(struct device *dev)
 static int ipa_suspend(struct device *dev)
 {
 	struct ipa *ipa = dev_get_drvdata(dev);
+	int ret;
 
 	/* Increment the disable depth to ensure that the IRQ won't
 	 * be re-enabled until the matching _enable call in
@@ -169,7 +170,15 @@ static int ipa_suspend(struct device *dev)
 	 */
 	ipa_interrupt_irq_disable(ipa);
 
-	return pm_runtime_force_suspend(dev);
+	/* Stop the DMA subsystem's own hardware accesses (BAM polling) */
+	if (ipa->setup_complete)
+		ipa_dma_system_suspend(&ipa->dma_subsys);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret && ipa->setup_complete)
+		ipa_dma_system_resume(&ipa->dma_subsys);
+
+	return ret;
 }
 
 static int ipa_resume(struct device *dev)
@@ -184,6 +193,9 @@ static int ipa_resume(struct device *dev)
 	 * that was received during suspend.
 	 */
 	ipa_interrupt_irq_enable(ipa);
+
+	if (ipa->setup_complete)
+		ipa_dma_system_resume(&ipa->dma_subsys);
 
 	return ret;
 }

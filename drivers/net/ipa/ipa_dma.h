@@ -159,6 +159,8 @@ struct ipa_dma {
 	void (*exit)(struct ipa_dma *dma_subsys);
 	void (*suspend)(struct ipa_dma *dma_subsys);
 	void (*resume)(struct ipa_dma *dma_subsys);
+	void (*system_suspend)(struct ipa_dma *dma_subsys);	/* optional */
+	void (*system_resume)(struct ipa_dma *dma_subsys);	/* optional */
 	u32 (*channel_tre_max)(struct ipa_dma *dma_subsys, u32 channel_id);
 	int (*channel_start)(struct ipa_dma *dma_subsys, u32 channel_id);
 	int (*channel_stop)(struct ipa_dma *dma_subsys, u32 channel_id);
@@ -280,6 +282,30 @@ static inline void ipa_dma_suspend(struct ipa_dma *dma_subsys)
 static inline void ipa_dma_resume(struct ipa_dma *dma_subsys)
 {
 	dma_subsys->resume(dma_subsys);
+}
+
+/**
+ * ipa_dma_system_suspend() - Prepare the DMA subsystem for system suspend
+ * @dma_subsys:	Pointer to ipa_dma structure
+ *
+ * Called before the IPA is forced into runtime suspend for a system
+ * suspend; the DMA subsystem must stop touching the hardware on its own
+ * (BAM completion polling) until ipa_dma_system_resume().
+ */
+static inline void ipa_dma_system_suspend(struct ipa_dma *dma_subsys)
+{
+	if (dma_subsys->system_suspend)
+		dma_subsys->system_suspend(dma_subsys);
+}
+
+/**
+ * ipa_dma_system_resume() - Resume the DMA subsystem after system suspend
+ * @dma_subsys:	Pointer to ipa_dma structure
+ */
+static inline void ipa_dma_system_resume(struct ipa_dma *dma_subsys)
+{
+	if (dma_subsys->system_resume)
+		dma_subsys->system_resume(dma_subsys);
 }
 
 /**
