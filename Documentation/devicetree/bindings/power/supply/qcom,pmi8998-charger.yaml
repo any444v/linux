@@ -44,6 +44,12 @@ properties:
 
   monitored-battery: true
 
+  input-current-limit-microamp:
+    description:
+      Input current limit on a dedicated charger port (DCP, QC). Defaults to
+      constant-charge-current-max-microamp of the monitored battery.
+    maximum: 4800000
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
     unevaluatedProperties: false
@@ -51,7 +57,10 @@ properties:
       The micro-USB connector of the charger input. With the PMIC strapped for
       micro-USB, the charger follows the ID pin through the type-c-change
       interrupt, drives VBUS from its OTG boost and switches the USB controller
-      linked to the connector to host while the ID pin is grounded.
+      linked to the connector to host while the ID pin is grounded. The
+      controller is a USB device only on a port with data lines (SDP, CDP),
+      and QC adapters (HVDCP) on dedicated charger ports are detected and
+      raised to 9 V at most.
 
 required:
   - compatible
