@@ -237,6 +237,15 @@
 #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
 #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
 
+#define HVDCP_PULSE_COUNT_MAX				0x35B
+#define PULSE_COUNT_QC2P0_12V				BIT(7)
+#define PULSE_COUNT_QC2P0_9V				BIT(6)
+#define PULSE_COUNT_QC3P0_MASK				GENMASK(5, 0)
+
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
+#define USBIN_ADAPTER_ALLOW_5V_TO_9V			8
+
 #define USBIN_OPTIONS_1_CFG				0x362
 #define CABLE_R_SEL_BIT					BIT(7)
 #define HVDCP_AUTH_ALG_EN_CFG_BIT			BIT(6)
@@ -365,6 +374,13 @@
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
+/* Fast charge current without a constant-charge-current-max-microamp */
+#define FCC_DEFAULT_UA					1950000
+/*
+ * QC 3.0 steps of 200 mV above 5 V: 15 give 8 V, the limit of the vendor
+ * driver for the micro-USB SDM636 phones (whyred, tulip)
+ */
+#define HVDCP3_MAX_PULSES				15
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
@@ -418,6 +434,11 @@ struct smb_init_register {
  * @otg_active:		The OTG boost drives VBUS and the port is a host
  * @usbin_suspend_req:	USB input suspend state requested through the power
  *			supply class, applied once the OTG boost is off
+ * @usb_role:		Role last set on @role_sw
+ * @usb_role_done:	The driver is going away: leave the role alone
+ * @dcp_icl_ua:		Input current limit on a dedicated charger (DCP, QC)
+ * @hvdcp_rerun:	QC detection was enabled at probe: run the detection
+ *			again for a dedicated charger already plugged in
  */
 struct smb_chip {
 	struct device *dev;
@@ -441,6 +462,11 @@ struct smb_chip {
 	struct mutex otg_lock;
 	bool otg_active;
 	bool usbin_suspend_req;
+	enum usb_role usb_role;
+	bool usb_role_done;
+
+	u32 dcp_icl_ua;
+	bool hvdcp_rerun;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -658,6 +684,55 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+/*
+ * In micro-USB mode with the ID pin floating, be a USB device only on a port
+ * with data lines (SDP, CDP), as the vendor driver does. On a dedicated
+ * charger the controller would hold D+ up, which breaks the QC handshake:
+ * QC 3.0 needs D+ at 0.6 V, and D+ and D- both at 3.3 V ask a QC 2.0 class B
+ * adapter for 20 V.
+ */
+static void smb_update_usb_role(struct smb_chip *chip)
+{
+	enum usb_role role = USB_ROLE_NONE;
+	unsigned int stat;
+	int rc;
+
+	if (!chip->role_sw)
+		return;
+
+	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+	if (rc < 0)
+		goto err;
+	if (stat & USBIN_PLUGIN_RT_STS_BIT) {
+		rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &stat);
+		if (rc < 0)
+			goto err;
+		if (stat & APSD_DTC_STATUS_DONE_BIT) {
+			rc = regmap_read(chip->regmap,
+					 chip->base + APSD_RESULT_STATUS, &stat);
+			if (rc < 0)
+				goto err;
+			if (stat & (SDP_CHARGER_BIT | CDP_CHARGER_BIT))
+				role = USB_ROLE_DEVICE;
+		}
+	}
+
+	mutex_lock(&chip->otg_lock);
+	if (!chip->otg_active && !chip->usb_role_done &&
+	    role != chip->usb_role) {
+		rc = usb_role_switch_set_role(chip->role_sw, role);
+		if (rc < 0)
+			dev_err(chip->dev, "Couldn't set USB role: %d\n", rc);
+		else
+			chip->usb_role = role;
+	}
+	mutex_unlock(&chip->otg_lock);
+	return;
+
+err:
+	dev_err(chip->dev, "Couldn't read the charger type: %d\n", rc);
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -666,6 +741,8 @@ static void smb_status_change_work(struct work_struct *work)
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
+
+	smb_update_usb_role(chip);
 
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online)
@@ -698,7 +775,7 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = CDP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_DCP:
-		current_ua = chip->batt_info->constant_charge_current_max_ua;
+		current_ua = chip->dcp_icl_ua;
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
@@ -707,6 +784,22 @@ static void smb_status_change_work(struct work_struct *work)
 	}
 
 	smb_set_current_limit(chip, current_ua);
+
+	/*
+	 * A dedicated charger plugged in before probe was detected without QC
+	 * detection: run it again, now that D+ is free (see smb_init_hvdcp()).
+	 */
+	if (chip->hvdcp_rerun) {
+		chip->hvdcp_rerun = false;
+		if (charger_type == POWER_SUPPLY_USB_TYPE_DCP) {
+			dev_dbg(chip->dev, "rerun apsd for QC detection\n");
+			regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+					   APSD_RERUN_BIT, APSD_RERUN_BIT);
+			schedule_delayed_work(&chip->status_change_work,
+					      msecs_to_jiffies(1500));
+		}
+	}
+
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -1070,8 +1163,13 @@ static void smb_otg_work(struct work_struct *work)
 
 		chip->otg_active = true;
 		rc = usb_role_switch_set_role(chip->role_sw, USB_ROLE_HOST);
+		if (!rc)
+			chip->usb_role = USB_ROLE_HOST;
 	} else {
-		rc = usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
+		/* smb_update_usb_role() below picks the device role if needed */
+		rc = usb_role_switch_set_role(chip->role_sw, USB_ROLE_NONE);
+		if (!rc)
+			chip->usb_role = USB_ROLE_NONE;
 		smb_otg_disable(chip);
 		chip->otg_active = false;
 		smb_write_usbin_suspend(chip, chip->usbin_suspend_req);
@@ -1084,6 +1182,8 @@ static void smb_otg_work(struct work_struct *work)
 
 unlock:
 	mutex_unlock(&chip->otg_lock);
+	if (!host)
+		smb_update_usb_role(chip);
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -1104,11 +1204,18 @@ static void smb_otg_teardown(void *data)
 
 	mutex_lock(&chip->otg_lock);
 	if (chip->otg_active) {
-		usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
 		smb_otg_disable(chip);
 		chip->otg_active = false;
 		smb_write_usbin_suspend(chip, chip->usbin_suspend_req);
 	}
+	/*
+	 * Back to the default role of the controller. The status work can still
+	 * run (its interrupt goes later), but leaves the role alone from now on:
+	 * the role switch is put next.
+	 */
+	usb_role_switch_set_role(chip->role_sw, USB_ROLE_DEVICE);
+	chip->usb_role = USB_ROLE_DEVICE;
+	chip->usb_role_done = true;
 	mutex_unlock(&chip->otg_lock);
 }
 
@@ -1194,6 +1301,7 @@ static int smb_init_micro_usb_otg(struct smb_chip *chip)
 				      chip->role_sw);
 	if (rc)
 		return rc;
+	chip->usb_role = usb_role_switch_get_role(chip->role_sw);
 
 	rc = smb_restart_micro_usb_fsm(chip);
 	if (rc < 0)
@@ -1232,6 +1340,53 @@ static int smb_init_micro_usb_otg(struct smb_chip *chip)
 	/* Pick up an adapter that was plugged in before probe */
 	schedule_delayed_work(&chip->otg_work,
 			      msecs_to_jiffies(OTG_DEGLITCH_MS));
+
+	return 0;
+}
+
+/*
+ * Detect QC adapters on dedicated charger ports and let the charger raise
+ * VBUS by itself (autonomous mode, as the vendor driver does in micro-USB
+ * mode): QC 2.0 to 9 V, QC 3.0 by HVDCP3_MAX_PULSES steps. Only with the USB
+ * role under our control, so that the controller leaves D+ alone on a
+ * dedicated charger (see smb_update_usb_role()).
+ */
+static int smb_init_hvdcp(struct smb_chip *chip)
+{
+	const u8 hvdcp = HVDCP_AUTH_ALG_EN_CFG_BIT |
+			 HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT | HVDCP_EN_BIT;
+	int rc;
+
+	if (!chip->role_sw)
+		return 0;
+
+	rc = regmap_update_bits(chip->regmap,
+				chip->base + HVDCP_PULSE_COUNT_MAX,
+				PULSE_COUNT_QC2P0_12V | PULSE_COUNT_QC2P0_9V |
+				PULSE_COUNT_QC3P0_MASK,
+				PULSE_COUNT_QC2P0_9V | HVDCP3_MAX_PULSES);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't set the QC voltage limits\n");
+
+	rc = regmap_update_bits(chip->regmap,
+				chip->base + USBIN_ADAPTER_ALLOW_CFG,
+				USBIN_ADAPTER_ALLOW_MASK,
+				USBIN_ADAPTER_ALLOW_5V_TO_9V);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't set the allowed adapters\n");
+
+	/* Leave the device role on a dedicated charger before the detection */
+	smb_update_usb_role(chip);
+
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
+				hvdcp, hvdcp);
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't enable QC detection\n");
+
+	chip->hvdcp_rerun = true;
 
 	return 0;
 }
@@ -1413,6 +1568,7 @@ static int smb_probe(struct platform_device *pdev)
 	unsigned int charge_enable;
 	unsigned int float_voltage_sel;
 	int float_voltage_uv;
+	int fcc_ua;
 	int rc, irq;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -1486,8 +1642,27 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
-	if (chip->batt_info->constant_charge_current_max_ua == -EINVAL)
+	if (chip->batt_info->constant_charge_current_max_ua == -EINVAL) {
 		chip->batt_info->constant_charge_current_max_ua = DCP_CURRENT_UA;
+		fcc_ua = FCC_DEFAULT_UA;
+	} else {
+		fcc_ua = chip->batt_info->constant_charge_current_max_ua;
+	}
+	if (fcc_ua <= 0 ||
+	    fcc_ua > FAST_CHARGE_CURRENT_SETTING_MASK * CURRENT_SCALE_FACTOR)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "fast charge current %d uA out of range\n",
+				     fcc_ua);
+
+	/* Without its own limit a dedicated charger gets the charge current */
+	if (device_property_read_u32(chip->dev, "input-current-limit-microamp",
+				     &chip->dcp_icl_ua))
+		chip->dcp_icl_ua =
+			chip->batt_info->constant_charge_current_max_ua;
+	if (chip->dcp_icl_ua > 4800000)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "input current limit %u uA over 4800000 uA\n",
+				     chip->dcp_icl_ua);
 
 	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
 					  smb_status_change_work);
@@ -1560,6 +1735,10 @@ skip_float_voltage:
 	if (rc < 0)
 		return rc;
 
+	rc = smb_init_hvdcp(chip);
+	if (rc < 0)
+		return rc;
+
 	devm_device_init_wakeup(chip->dev);
 
 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
@@ -1572,14 +1751,15 @@ skip_float_voltage:
 
 	/*
 	 * This overrides all of the other current limits and is expected
-	 * to be used for setting limits based on temperature. We set some
-	 * relatively safe default value while still allowing a comfortably
-	 * fast charging rate. Once temperature monitoring is hooked up we
-	 * would expect this to be changed dynamically based on temperature
-	 * reporting.
+	 * to be used for setting limits based on temperature. Without a
+	 * battery limit we set some relatively safe default value while still
+	 * allowing a comfortably fast charging rate. Once temperature
+	 * monitoring is hooked up we would expect this to be changed
+	 * dynamically based on temperature reporting; until then the JEITA
+	 * hardware limits apply.
 	 */
 	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			  1950000 / CURRENT_SCALE_FACTOR);
+			  fcc_ua / CURRENT_SCALE_FACTOR);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
