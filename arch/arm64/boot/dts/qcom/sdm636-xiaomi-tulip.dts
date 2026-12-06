@@ -33,6 +33,9 @@
 		charge-full-design-microamp-hours = <4000000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4408000>;
+		/* qcom,fcc-max-ua and qcom,fv-max-uv of the vendor charger */
+		constant-charge-current-max-microamp = <2500000>;
+		constant-charge-voltage-max-microvolt = <4400000>;
 	};
 
 	chosen {
@@ -333,6 +336,8 @@
 
 &pm660_charger {
 	monitored-battery = <&battery>;
+	/* qcom,usb-icl-ua of the vendor charger, its limit for DCP and QC */
+	input-current-limit-microamp = <2000000>;
 
 	status = "okay";
 
