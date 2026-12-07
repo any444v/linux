@@ -187,6 +187,14 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 		return;
 	}
 
+	/*
+	 * Testing an overclock: devfreq does not go past the power up cap either until
+	 * max_freq in sysfs is raised (the same QoS request)
+	 */
+	if (msm_gpu_start_rate(gpu) < gpu->fast_rate)
+		dev_pm_qos_update_request(&df->devfreq->user_max_freq_req,
+					  DIV_ROUND_UP(msm_gpu_start_rate(gpu), HZ_PER_KHZ));
+
 	devfreq_suspend_device(df->devfreq);
 
 	gpu->cooling = of_devfreq_cooling_register(gpu->pdev->dev.of_node, df->devfreq);

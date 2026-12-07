@@ -177,6 +177,16 @@
 	};
 };
 
+/*
+ * Test: hold VDD_CX at turbo. The vendor kernel has no GFX regulator (stub) and puts each
+ * GPU corner's voltage on CX (cpr4 gfx system-supply = pm660l_s3_level, rwcx); here the
+ * GPU votes only MX. Does 465/588 MHz work with CX at turbo?
+ */
+&gpucc {
+	power-domains = <&rpmpd RPMPD_VDDCX>;
+	required-opps = <&rpmpd_opp_turbo>;
+};
+
 &apc_cprh {
 	status = "okay";
 };
