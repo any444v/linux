@@ -55,6 +55,22 @@
 		};
 	};
 
+	fingerprint {
+		compatible = "goodix,gf3208";
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <72 IRQ_TYPE_EDGE_RISING>;
+
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vreg_l3b_3p3>;
+
+		/* TZ owns the SPI bus (QUP on GPIO 8-11) and drives the sensor */
+		firmware-name = "goodixfp";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&fp_int_default>, <&fp_rst_default>;
+	};
+
 	gpio-hall-sensor {
 		compatible = "gpio-keys";
 
@@ -904,6 +920,20 @@
 
 &tlmm {
 	gpio-reserved-ranges = <8 4>;
+
+	fp_int_default: fp-int-default-state {
+		pins = "gpio72";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fp_rst_default: fp-rst-default-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	gpio_hall_sensor_default: gpio-hall-sensor-default-state {
 		pins = "gpio75";
