@@ -126,6 +126,7 @@ enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
 	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+	QSEECOM_TZ_CMD_SERV_IMAGE_LOAD		= 7,
 };
 
 enum qcom_scm_qseecom_tz_cmd_listener {
@@ -2600,6 +2601,58 @@ int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
+
+/**
+ * qcom_scm_qseecom_serv_image_load() - Load a QSEE service image (cmnlib).
+ * @img:     The image, laid out as for qcom_scm_qseecom_app_load().
+ * @mdt_len: Length of the .mdt metadata at the start of @img, or zero.
+ * @img_len: Total length of @img.
+ *
+ * Older QSEE (TZ.BF.4.0, e.g. SDM660) links its applications against the
+ * cmnlib (32-bit) and cmnlib64 shared libraries, and does not load them
+ * itself: the normal world has to, before the first application of that
+ * class. Downstream qseecom does it with QSEOS_LOAD_SERV_IMAGE_COMMAND, which
+ * is APP_MGR command 7 with the same three values as APP_START. Unlike
+ * APP_START it returns no application id.
+ *
+ * Return: Zero on success, nonzero on failure.
+ */
+int qcom_scm_qseecom_serv_image_load(void *img, size_t mdt_len, size_t img_len)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	phys_addr_t img_phys;
+	int status;
+
+	if (!img || !img_len || mdt_len > img_len)
+		return -EINVAL;
+
+	img_phys = qcom_tzmem_to_phys(img);
+	if (!img_phys)
+		return -EINVAL;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = QSEECOM_TZ_CMD_SERV_IMAGE_LOAD;
+	desc.arginfo = QCOM_SCM_ARGS(3);
+	desc.args[0] = mdt_len;
+	desc.args[1] = img_len;
+	desc.args[2] = img_phys;
+
+	status = qcom_scm_qseecom_call(&desc, &res);
+	if (status)
+		return status;
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_info(__scm->dev,
+			 "qseecom: service image rejected: result %llu, type %llu, data %llu\n",
+			 res.result, res.resp_type, res.data);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_serv_image_load);
 
 /**
  * qcom_scm_qseecom_app_shutdown() - Unload a QSEE application.

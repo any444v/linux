@@ -222,6 +222,7 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
 int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
 			      u32 *app_id);
 int qcom_scm_qseecom_app_shutdown(u32 app_id);
+int qcom_scm_qseecom_serv_image_load(void *img, size_t mdt_len, size_t img_len);
 int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener);
 int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
@@ -241,6 +242,12 @@ static inline int qcom_scm_qseecom_app_load(void *img, size_t mdt_len,
 }
 
 static inline int qcom_scm_qseecom_app_shutdown(u32 app_id)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_serv_image_load(void *img, size_t mdt_len,
+						   size_t img_len)
 {
 	return -EINVAL;
 }

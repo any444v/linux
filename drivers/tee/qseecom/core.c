@@ -29,6 +29,7 @@
 
 #include <linux/capability.h>
 #include <linux/cleanup.h>
+#include <linux/elf.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
 #include <linux/list.h>
@@ -148,6 +149,8 @@ struct qseecom_tee {
 	struct mutex apps_lock;
 	u32 next_app_gen;
 	struct list_head apps;
+	struct mutex cmnlib_lock;
+	bool cmnlib_tried[2];
 };
 
 /**
@@ -1399,6 +1402,160 @@ static void qseecom_tee_supp_release(struct tee_context *ctx)
 }
 
 /*
+ * Fetch <name>.mdt (and its .bNN segments) or <name>.mbn. @split says which.
+ */
+static int qseecom_tee_request_image(struct qseecom_tee *qtee, const char *name,
+				     const struct firmware **fw, char *fw_name,
+				     size_t fw_name_len, bool *split)
+{
+	int ret;
+
+	snprintf(fw_name, fw_name_len, "%s.mdt", name);
+	ret = firmware_request_nowarn(fw, fw_name, qtee->dev);
+	*split = !ret;
+	if (ret == -ENOENT) {
+		snprintf(fw_name, fw_name_len, "%s.mbn", name);
+		ret = request_firmware(fw, fw_name, qtee->dev);
+	}
+	return ret;
+}
+
+/*
+ * Assemble @fw into TZ memory and hand it to QSEE, as an application
+ * (@app_id set on success) or, with @service, as a service image (cmnlib).
+ */
+static int qseecom_tee_stage_image(struct qseecom_tee *qtee,
+				   const struct firmware *fw,
+				   const char *fw_name, bool split,
+				   bool service, u32 *app_id)
+{
+	struct qcom_tzmem_pool_config pool_config = {
+		.policy = QCOM_TZMEM_POLICY_STATIC,
+	};
+	size_t img_len, mdt_len, stage_len;
+	phys_addr_t stage_phys, img_phys;
+	struct qcom_tzmem_pool *pool;
+	void *stage, *aligned;
+	ssize_t len;
+	int ret;
+
+	if (split) {
+		len = qcom_mdt_get_image_size(fw);
+		if (len < 0)
+			return len;
+		mdt_len = fw->size;
+	} else {
+		len = fw->size;
+		mdt_len = 0;
+	}
+
+	if (len > QSEECOM_TEE_MAX_IMAGE)
+		return -EFBIG;
+
+	img_len = len;
+
+	/*
+	 * Stage the image through a pool of its own rather than the shared one.
+	 * Two reasons, and both were learned the hard way:
+	 *
+	 * TZ maps the image itself and wants it at a 4 MiB aligned physical
+	 * address -- Android's qseecom driver reserves its TA region that way -- so the
+	 * buffer has to be big enough to contain an aligned copy. The shared
+	 * pool only promises page alignment.
+	 *
+	 * And an image is *large*: nine megabytes of staging for a five
+	 * megabyte application. Taking that from the shared pool grows it
+	 * permanently, since it never shrinks, which starves every other user
+	 * of the same TZ memory region. A dedicated pool goes away again.
+	 */
+	stage_len = PAGE_ALIGN(img_len) + QSEECOM_TEE_IMAGE_ALIGN;
+	pool_config.initial_size = stage_len;
+	pool_config.max_size = stage_len;
+
+	pool = qcom_tzmem_pool_new(&pool_config);
+	if (IS_ERR(pool))
+		return PTR_ERR(pool);
+
+	stage = qcom_tzmem_alloc(pool, stage_len, GFP_KERNEL);
+	if (!stage) {
+		qcom_tzmem_pool_free(pool);
+		return -ENOMEM;
+	}
+
+	/* The area is physically contiguous, so an offset applies to both. */
+	stage_phys = qcom_tzmem_to_phys(stage);
+	img_phys = ALIGN(stage_phys, QSEECOM_TEE_IMAGE_ALIGN);
+	aligned = stage + (img_phys - stage_phys);
+
+	if (split) {
+		len = qcom_mdt_read_image(qtee->dev, fw, fw_name, aligned,
+					  img_len);
+	} else {
+		memcpy(aligned, fw->data, img_len);
+		len = img_len;
+	}
+
+	if (len < 0)
+		ret = len;
+	else if (service)
+		ret = qcom_scm_qseecom_serv_image_load(aligned, mdt_len, img_len);
+	else
+		ret = qcom_scm_qseecom_app_load(aligned, mdt_len, img_len,
+						app_id);
+
+	qcom_tzmem_free(stage);
+	qcom_tzmem_pool_free(pool);
+
+	return ret;
+}
+
+/*
+ * Older QSEE (TZ.BF.4.0: SDM660 and its kin) links applications against
+ * cmnlib or cmnlib64 and expects the normal world to have loaded the one an
+ * application needs before the application itself, as downstream qseecom
+ * does on the first load of each class. Newer QSEE ships them itself. So try
+ * once per class, if the firmware is there, and carry on either way: a
+ * failure here (not present, or already loaded by an earlier boot stage)
+ * shows up as the application's own load failing, which is reported.
+ */
+static void qseecom_tee_load_cmnlib(struct qseecom_tee *qtee, u8 elf_class)
+{
+	const char *name = elf_class == ELFCLASS64 ? "cmnlib64" : "cmnlib";
+	char fw_name[sizeof("cmnlib64.mdt")];
+	const struct firmware *fw;
+	int idx = elf_class == ELFCLASS64;
+	bool split;
+	int ret;
+
+	if (elf_class != ELFCLASS32 && elf_class != ELFCLASS64)
+		return;
+
+	guard(mutex)(&qtee->cmnlib_lock);
+	if (qtee->cmnlib_tried[idx])
+		return;
+	qtee->cmnlib_tried[idx] = true;
+
+	snprintf(fw_name, sizeof(fw_name), "%s.mdt", name);
+	ret = firmware_request_nowarn(&fw, fw_name, qtee->dev);
+	split = !ret;
+	if (ret == -ENOENT) {
+		snprintf(fw_name, sizeof(fw_name), "%s.mbn", name);
+		ret = firmware_request_nowarn(&fw, fw_name, qtee->dev);
+	}
+	if (ret) {
+		dev_dbg(qtee->dev, "no %s image: %d\n", name, ret);
+		return;
+	}
+
+	ret = qseecom_tee_stage_image(qtee, fw, fw_name, split, true, NULL);
+	release_firmware(fw);
+	if (ret)
+		dev_warn(qtee->dev, "failed to load %s: %d\n", name, ret);
+	else
+		dev_info(qtee->dev, "loaded %s\n", name);
+}
+
+/*
  * Load an application from firmware the kernel fetches itself, and remember
  * what TZ called it.
  *
@@ -1446,18 +1603,10 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	u32 app_gen = 0;
 	struct qseecom_tee_context *ctxdata = ctx->data;
 	struct qseecom_tee *qtee = ctxdata->qtee;
-	struct qcom_tzmem_pool_config pool_config = {
-		.policy = QCOM_TZMEM_POLICY_STATIC,
-	};
 	char fw_name[QSEECOM_TEE_MAX_APP_NAME + sizeof(".mdt")];
 	char app_name[QSEECOM_TEE_MAX_APP_NAME];
-	size_t img_len, mdt_len, stage_len;
-	phys_addr_t stage_phys, img_phys;
 	const struct firmware *fw;
-	void *stage, *aligned;
 	bool split;
-	ssize_t len;
-	struct qcom_tzmem_pool *pool;
 	u32 app_id;
 	int ret;
 
@@ -1468,87 +1617,16 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	if (ret)
 		return ret;
 
-	snprintf(fw_name, sizeof(fw_name), "%s.mdt", app_name);
-	ret = firmware_request_nowarn(&fw, fw_name, qtee->dev);
-	split = !ret;
-	if (ret == -ENOENT) {
-		snprintf(fw_name, sizeof(fw_name), "%s.mbn", app_name);
-		ret = request_firmware(&fw, fw_name, qtee->dev);
-	}
+	ret = qseecom_tee_request_image(qtee, app_name, &fw, fw_name,
+					sizeof(fw_name), &split);
 	if (ret)
 		return ret;
 
-	if (split) {
-		len = qcom_mdt_get_image_size(fw);
-		if (len < 0) {
-			ret = len;
-			goto out_release;
-		}
-		mdt_len = fw->size;
-	} else {
-		len = fw->size;
-		mdt_len = 0;
-	}
+	/* Both forms start with the ELF header: the .mdt, or the .mbn itself. */
+	if (fw->size > EI_CLASS && !memcmp(fw->data, ELFMAG, SELFMAG))
+		qseecom_tee_load_cmnlib(qtee, fw->data[EI_CLASS]);
 
-	if (len > QSEECOM_TEE_MAX_IMAGE) {
-		ret = -EFBIG;
-		goto out_release;
-	}
-
-	img_len = len;
-
-	/*
-	 * Stage the image through a pool of its own rather than the shared one.
-	 * Two reasons, and both were learned the hard way:
-	 *
-	 * TZ maps the image itself and wants it at a 4 MiB aligned physical
-	 * address -- Android's qseecom driver reserves its TA region that way -- so the
-	 * buffer has to be big enough to contain an aligned copy. The shared
-	 * pool only promises page alignment.
-	 *
-	 * And an image is *large*: nine megabytes of staging for a five
-	 * megabyte application. Taking that from the shared pool grows it
-	 * permanently, since it never shrinks, which starves every other user
-	 * of the same TZ memory region. A dedicated pool goes away again.
-	 */
-	stage_len = PAGE_ALIGN(img_len) + QSEECOM_TEE_IMAGE_ALIGN;
-	pool_config.initial_size = stage_len;
-	pool_config.max_size = stage_len;
-
-	pool = qcom_tzmem_pool_new(&pool_config);
-	if (IS_ERR(pool)) {
-		ret = PTR_ERR(pool);
-		goto out_release;
-	}
-
-	stage = qcom_tzmem_alloc(pool, stage_len, GFP_KERNEL);
-	if (!stage) {
-		qcom_tzmem_pool_free(pool);
-		ret = -ENOMEM;
-		goto out_release;
-	}
-
-	/* The area is physically contiguous, so an offset applies to both. */
-	stage_phys = qcom_tzmem_to_phys(stage);
-	img_phys = ALIGN(stage_phys, QSEECOM_TEE_IMAGE_ALIGN);
-	aligned = stage + (img_phys - stage_phys);
-
-	if (split) {
-		len = qcom_mdt_read_image(qtee->dev, fw, fw_name, aligned,
-					  img_len);
-	} else {
-		memcpy(aligned, fw->data, img_len);
-		len = img_len;
-	}
-
-	if (len < 0)
-		ret = len;
-	else
-		ret = qcom_scm_qseecom_app_load(aligned, mdt_len, img_len,
-						&app_id);
-
-	qcom_tzmem_free(stage);
-	qcom_tzmem_pool_free(pool);
+	ret = qseecom_tee_stage_image(qtee, fw, fw_name, split, false, &app_id);
 	release_firmware(fw);
 
 	if (ret) {
@@ -1583,10 +1661,6 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	arg->ret_origin = 0;
 
 	return 0;
-
-out_release:
-	release_firmware(fw);
-	return ret;
 
 err_shutdown:
 	if (qcom_scm_qseecom_app_shutdown(app_id))
@@ -1844,6 +1918,10 @@ static int qseecom_tee_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = devm_mutex_init(dev, &qtee->apps_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &qtee->cmnlib_lock);
 	if (ret)
 		return ret;
 
