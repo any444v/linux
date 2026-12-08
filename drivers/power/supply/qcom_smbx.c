@@ -407,6 +407,8 @@
 #define QC_9V_MIN_UV					7000000
 /* APSD rerun and the work after it, as for the plug-in interrupt */
 #define APSD_RERUN_MS					1500
+/* Status work runs, 1 s apart, before APSD is run again */
+#define APSD_WAITS					5
 /* clang-format on */
 
 /* QC 2.0 through the USB PHY, see smb_qc_start() */
@@ -472,6 +474,7 @@ struct smb_init_register {
  * @hvdcp_off:		HVDCP_EN cleared by the driver, see smb_qc_check()
  * @apsd_fresh:		APSD ran again on free data lines since the last plug
  *			event
+ * @apsd_waits:		Status work runs that found APSD not done
  */
 struct smb_chip {
 	struct device *dev;
@@ -510,6 +513,7 @@ struct smb_chip {
 	bool qc_done;
 	bool hvdcp_off;
 	bool apsd_fresh;
+	unsigned int apsd_waits;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -1090,14 +1094,24 @@ static void smb_status_change_work(struct work_struct *work)
 		return;
 	}
 
+	/*
+	 * APSD may still be running: with D+ biased high and D- pulled down
+	 * (a QC adapter in QC mode on a biased port) it takes over 2 s, until
+	 * its slow plug-in timeout. Run it again only once it had the time.
+	 */
 	if (rc < 0) {
-		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					APSD_RERUN_BIT, APSD_RERUN_BIT);
+		if (++chip->apsd_waits < APSD_WAITS) {
+			dev_dbg(chip->dev, "apsd not done, waiting\n");
+		} else {
+			chip->apsd_waits = 0;
+			smb_apsd_rerun(chip);
+			dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
+		}
 		schedule_delayed_work(&chip->status_change_work,
 				      msecs_to_jiffies(1000));
-		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
 		return;
 	}
+	chip->apsd_waits = 0;
 
 	switch (charger_type) {
 	case POWER_SUPPLY_USB_TYPE_CDP:
