@@ -9,6 +9,7 @@
  */
 
 #include <linux/bits.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
@@ -467,6 +468,9 @@ struct smb_chip {
 
 	u32 dcp_icl_ua;
 	bool hvdcp_rerun;
+
+	struct dentry *dbg;
+	u32 dbg_addr;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -1560,6 +1564,38 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
+/* Test only: raw access to the charger peripherals (base + 0x000..0x7ff) */
+static int smb_dbg_data_get(void *data, u64 *val)
+{
+	struct smb_chip *chip = data;
+	unsigned int v;
+	int rc;
+
+	if (chip->dbg_addr > 0x7ff)
+		return -EINVAL;
+	rc = regmap_read(chip->regmap, chip->base + chip->dbg_addr, &v);
+	*val = v;
+	return rc;
+}
+
+static int smb_dbg_data_set(void *data, u64 val)
+{
+	struct smb_chip *chip = data;
+
+	if (chip->dbg_addr > 0x7ff || val > 0xff)
+		return -EINVAL;
+	dev_info(chip->dev, "dbg write 0x%03x = 0x%02llx\n", chip->dbg_addr, val);
+	return regmap_write(chip->regmap, chip->base + chip->dbg_addr, val);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(smb_dbg_data_fops, smb_dbg_data_get, smb_dbg_data_set, "0x%02llx\n");
+
+static void smb_dbg_remove(void *data)
+{
+	struct smb_chip *chip = data;
+
+	debugfs_remove_recursive(chip->dbg);
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -1763,6 +1799,11 @@ skip_float_voltage:
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
+
+	chip->dbg = debugfs_create_dir("qcom_smbx", NULL);
+	debugfs_create_x32("addr", 0600, chip->dbg, &chip->dbg_addr);
+	debugfs_create_file_unsafe("data", 0600, chip->dbg, chip, &smb_dbg_data_fops);
+	devm_add_action_or_reset(chip->dev, smb_dbg_remove, chip);
 
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);
