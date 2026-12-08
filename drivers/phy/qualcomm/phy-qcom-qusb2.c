@@ -57,6 +57,34 @@
 #define DMSE_INTR_EN				BIT(1)
 #define DPSE_INTR_EN				BIT(0)
 
+/*
+ * Charger detection sources, UTMI override and line state, at these offsets
+ * with the msm8996 register layout (names of the downstream driver)
+ */
+#define QUSB2PHY_PORT_QC1		0x70
+#define VDM_SRC_EN			BIT(4)
+#define VDP_SRC_EN			BIT(2)
+
+#define QUSB2PHY_PORT_QC2		0x74
+#define RPUP_LOW_EN			BIT(5)
+#define RPUM_LOW_EN			BIT(4)
+#define RDP_UP_EN			BIT(3)
+#define RDM_UP_EN			BIT(1)
+
+#define QUSB2PHY_PORT_UTMI_CTRL1	0xc0
+#define SUSPEND_N			BIT(5)
+#define TERM_SELECT			BIT(4)
+#define XCVR_SELECT_FS			BIT(2)
+#define OP_MODE_NON_DRIVE		BIT(0)
+
+#define QUSB2PHY_PORT_UTMI_CTRL2	0xc4
+#define UTMI_ULPI_SEL			BIT(7)
+#define UTMI_TEST_MUX_SEL		BIT(6)
+
+#define QUSB2PHY_PORT_UTMI_STATUS	0xf4
+#define LINESTATE_DP			BIT(0)
+#define LINESTATE_DM			BIT(1)
+
 /* QUSB2PHY_PLL_CORE_INPUT_OVERRIDE register bits */
 #define CORE_PLL_EN_FROM_RESET			BIT(4)
 #define CORE_RESET				BIT(5)
@@ -306,6 +334,9 @@ struct qusb2_phy_cfg {
 
 	/* true if PHY default clk scheme is single-ended */
 	bool se_clk_scheme_default;
+
+	/* true if the charger line states are supported (msm8996 layout) */
+	bool has_chg_lines;
 };
 
 static const struct qusb2_phy_cfg msm8996_phy_cfg = {
@@ -379,6 +410,7 @@ static const struct qusb2_phy_cfg sdm660_phy_cfg = {
 	.disable_ctrl	= (CLAMP_N_EN | FREEZIO_N | POWER_DOWN),
 	.mask_core_ready = PLL_LOCKED,
 	.autoresume_en	 = BIT(3),
+	.has_chg_lines	= true,
 };
 
 static const struct qusb2_phy_cfg shikra_phy_cfg = {
@@ -479,6 +511,15 @@ struct qusb2_phy {
 	bool has_se_clk_scheme;
 	bool phy_initialized;
 	enum phy_mode mode;
+
+	/* charger line state requested, and the one in the registers */
+	enum phy_usb_chg_state chg_state;
+	enum phy_usb_chg_state chg_hw;
+	/* register values from before the charger line state */
+	u32 chg_utmi_ctrl1;
+	u32 chg_utmi_ctrl2;
+	u32 chg_qc1;
+	u32 chg_qc2;
 };
 
 static inline void qusb2_write_mask(void __iomem *base, u32 offset,
@@ -757,6 +798,160 @@ disable_iface_clk:
 	return ret;
 }
 
+static void qusb2_phy_chg_write(struct qusb2_phy *qphy, u32 offset, u32 val)
+{
+	writel(val, qphy->base + offset);
+
+	/* Ensure the write is completed */
+	readl(qphy->base + offset);
+}
+
+/* Give the data lines back to the controller */
+static void qusb2_phy_chg_release(struct qusb2_phy *qphy)
+{
+	switch (qphy->chg_hw) {
+	case PHY_USB_CHG_PULLDOWN:
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL2,
+				    qphy->chg_utmi_ctrl2);
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL1,
+				    qphy->chg_utmi_ctrl1);
+		break;
+	case PHY_USB_CHG_QC2_9V:
+		/* D- first: D+ high with D- low is no QC 2.0 request */
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_QC1, qphy->chg_qc1);
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_QC2, qphy->chg_qc2);
+		break;
+	default:
+		break;
+	}
+
+	qphy->chg_hw = PHY_USB_CHG_RELEASE;
+}
+
+/*
+ * The 15 kOhm pulldowns of a host port, without the controller: a
+ * non-driving full-speed transceiver under the UTMI override
+ */
+static void qusb2_phy_chg_pulldown(struct qusb2_phy *qphy)
+{
+	qphy->chg_utmi_ctrl1 = readl(qphy->base + QUSB2PHY_PORT_UTMI_CTRL1);
+	qphy->chg_utmi_ctrl2 = readl(qphy->base + QUSB2PHY_PORT_UTMI_CTRL2);
+
+	qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL1,
+			    SUSPEND_N | TERM_SELECT | XCVR_SELECT_FS |
+			    OP_MODE_NON_DRIVE);
+	qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL2,
+			    UTMI_ULPI_SEL | UTMI_TEST_MUX_SEL);
+
+	qphy->chg_hw = PHY_USB_CHG_PULLDOWN;
+}
+
+/*
+ * QC 2.0 9 V request: D+ pulled up, D- at 0.6 V. D- goes to 0.6 V only with
+ * D+ high and D- low: D- at 0.6 V on a D+ at 0.6 V asks for 12 V, and D- high
+ * with D+ high for 20 V. A D- that reads high once driven is let go again
+ * well within the adapter's debounce time.
+ */
+static int qusb2_phy_chg_qc2_9v(struct qusb2_phy *qphy)
+{
+	u32 lines;
+
+	qphy->chg_qc1 = readl(qphy->base + QUSB2PHY_PORT_QC1);
+	qphy->chg_qc2 = readl(qphy->base + QUSB2PHY_PORT_QC2);
+
+	/* The pull-up before the pulldowns go, so that D+ does not drop */
+	qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_QC2,
+			    qphy->chg_qc2 | RDP_UP_EN | RPUP_LOW_EN);
+	if (qphy->chg_hw == PHY_USB_CHG_PULLDOWN) {
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL2,
+				    qphy->chg_utmi_ctrl2);
+		qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_UTMI_CTRL1,
+				    qphy->chg_utmi_ctrl1);
+	}
+	qphy->chg_hw = PHY_USB_CHG_QC2_9V;
+
+	usleep_range(10000, 11000);
+	lines = readl(qphy->base + QUSB2PHY_PORT_UTMI_STATUS) &
+		(LINESTATE_DP | LINESTATE_DM);
+	if (lines != LINESTATE_DP)
+		goto refuse;
+
+	qusb2_phy_chg_write(qphy, QUSB2PHY_PORT_QC1,
+			    qphy->chg_qc1 | VDM_SRC_EN);
+
+	usleep_range(1000, 2000);
+	lines = readl(qphy->base + QUSB2PHY_PORT_UTMI_STATUS) &
+		(LINESTATE_DP | LINESTATE_DM);
+	if (lines != LINESTATE_DP)
+		goto refuse;
+
+	return 0;
+
+refuse:
+	qusb2_phy_chg_release(qphy);
+	qphy->chg_state = PHY_USB_CHG_RELEASE;
+	dev_warn(&qphy->phy->dev, "line state %#x, no QC 2.0 9 V request\n",
+		 lines);
+
+	return -EIO;
+}
+
+static int qusb2_phy_chg_apply(struct qusb2_phy *qphy)
+{
+	if (qphy->chg_hw == qphy->chg_state)
+		return 0;
+
+	switch (qphy->chg_state) {
+	case PHY_USB_CHG_RELEASE:
+		qusb2_phy_chg_release(qphy);
+		return 0;
+	case PHY_USB_CHG_PULLDOWN:
+		qusb2_phy_chg_release(qphy);
+		qusb2_phy_chg_pulldown(qphy);
+		return 0;
+	case PHY_USB_CHG_QC2_9V:
+		return qusb2_phy_chg_qc2_9v(qphy);
+	}
+
+	return -EINVAL;
+}
+
+/*
+ * Hold the data lines for the charger. The state stays across phy_exit() and
+ * is applied again by phy_init(): the lines are free while the PHY is off.
+ */
+static int qusb2_phy_notify_phystate(struct phy *phy, union phy_notify state)
+{
+	struct qusb2_phy *qphy = phy_get_drvdata(phy);
+	int ret;
+
+	if (!qphy->cfg->has_chg_lines)
+		return -EOPNOTSUPP;
+
+	switch (state.usb_chg_state) {
+	case PHY_USB_CHG_RELEASE:
+	case PHY_USB_CHG_PULLDOWN:
+	case PHY_USB_CHG_QC2_9V:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	qphy->chg_state = state.usb_chg_state;
+	if (!qphy->phy_initialized)
+		return 0;
+
+	ret = phy_pm_runtime_get_sync(phy);
+	if (ret < 0 && ret != -ENOTSUPP)
+		return ret;
+
+	ret = qusb2_phy_chg_apply(qphy);
+
+	phy_pm_runtime_put(phy);
+
+	return ret;
+}
+
 static int qusb2_phy_init(struct phy *phy)
 {
 	struct qusb2_phy *qphy = phy_get_drvdata(phy);
@@ -891,6 +1086,11 @@ static int qusb2_phy_init(struct phy *phy)
 	}
 	qphy->phy_initialized = true;
 
+	/* Out of reset the lines are free: hold them again for the charger */
+	qphy->chg_hw = PHY_USB_CHG_RELEASE;
+	if (qphy->chg_state != PHY_USB_CHG_RELEASE)
+		qusb2_phy_chg_apply(qphy);
+
 	return 0;
 
 disable_ref_clk:
@@ -927,6 +1127,7 @@ static int qusb2_phy_exit(struct phy *phy)
 	regulator_bulk_disable(ARRAY_SIZE(qphy->vregs), qphy->vregs);
 
 	qphy->phy_initialized = false;
+	qphy->chg_hw = PHY_USB_CHG_RELEASE;
 
 	return 0;
 }
@@ -935,6 +1136,7 @@ static const struct phy_ops qusb2_phy_gen_ops = {
 	.init		= qusb2_phy_init,
 	.exit		= qusb2_phy_exit,
 	.set_mode	= qusb2_phy_set_mode,
+	.notify_phystate = qusb2_phy_notify_phystate,
 	.owner		= THIS_MODULE,
 };
 
