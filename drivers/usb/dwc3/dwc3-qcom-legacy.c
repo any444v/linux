@@ -16,6 +16,7 @@
 #include <linux/interconnect.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
@@ -153,6 +154,54 @@ static int dwc3_qcom_host_notifier(struct notifier_block *nb,
 	qcom->mode = event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
 
 	return NOTIFY_DONE;
+}
+
+/*
+ * With a USB role switch on the core, VBUS is valid for the controller in the
+ * device role only. In the none role (nothing attached, or a dedicated charger)
+ * the connected controller pulls D+ up, and on a charger port, where D+ and D-
+ * are shorted, D- with it: the charger detection of the PMIC then sees no
+ * dedicated charger port.
+ */
+static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role role)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+
+	if (pm_runtime_resume_and_get(qcom->dev)) {
+		dev_dbg(qcom->dev, "Failed to resume device\n");
+		return;
+	}
+
+	dwc3_qcom_vbus_override_enable(qcom, role == USB_ROLE_DEVICE);
+
+	pm_runtime_put(qcom->dev);
+}
+
+static const struct dwc3_glue_ops dwc3_qcom_glue_ops = {
+	.pre_set_role	= dwc3_qcom_set_role_notifier,
+};
+
+/*
+ * The VBUS override stays as set at probe until the role switch provider sets
+ * a role: providers set the role they see when they probe.
+ */
+static int dwc3_qcom_setup_role_switch(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc;
+
+	if (qcom->edev ||
+	    !device_property_read_bool(&qcom->dwc3->dev, "usb-role-switch"))
+		return 0;
+
+	dwc = platform_get_drvdata(qcom->dwc3);
+	if (!dwc)
+		return dev_err_probe(qcom->dev, -EPROBE_DEFER,
+				     "dwc3 core not probed yet\n");
+
+	if (dwc->role_sw)
+		dwc->glue_ops = &dwc3_qcom_glue_ops;
+
+	return 0;
 }
 
 static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
@@ -819,6 +868,11 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	/* register extcon to override sw_vbus on Vbus change later */
 	ret = dwc3_qcom_register_extcon(qcom);
+	if (ret)
+		goto interconnect_exit;
+
+	/* or follow the role of the core's role switch */
+	ret = dwc3_qcom_setup_role_switch(qcom);
 	if (ret)
 		goto interconnect_exit;
 
