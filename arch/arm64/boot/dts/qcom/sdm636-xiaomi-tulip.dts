@@ -357,6 +357,8 @@
 	monitored-battery = <&battery>;
 	/* qcom,usb-icl-ua of the vendor charger, its limit for DCP and QC */
 	input-current-limit-microamp = <2000000>;
+	/* QC 2.0 on ports that bias the data lines */
+	phys = <&qusb2phy0>;
 
 	status = "okay";
 
