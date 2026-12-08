@@ -50,6 +50,15 @@ properties:
       constant-charge-current-max-microamp of the monitored battery.
     maximum: 4800000
 
+  phys:
+    maxItems: 1
+    description:
+      USB 2.0 PHY of the connector. On ports that bias D+ and D- (Apple or
+      Samsung levels), where charger detection finds no dedicated charger
+      port, the charger has the PHY pull the data lines down for the
+      detection and request 9 V from a QC 2.0 adapter itself. Only with a
+      micro-USB connector.
+
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
     unevaluatedProperties: false
