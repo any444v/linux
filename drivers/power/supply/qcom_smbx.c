@@ -461,6 +461,9 @@ struct smb_init_register {
  * @usb_role:		Role last set on @role_sw
  * @usb_role_done:	The driver is going away: leave the role alone
  * @dcp_icl_ua:		Input current limit on a dedicated charger (DCP, QC)
+ * @fcc_lock:		Protects @charge_type and the fast charge current setting
+ * @fcc_ua:		Fast charge current of the Fast charge type, 0 until set
+ * @charge_type:	POWER_SUPPLY_CHARGE_TYPE_FAST or _STANDARD
  * @hvdcp_rerun:	QC detection was enabled at probe: run the detection
  *			again for a dedicated charger already plugged in
  * @usb_phy:		USB 2.0 PHY of the connector, for QC 2.0 on ports that
@@ -502,6 +505,9 @@ struct smb_chip {
 	bool usb_role_done;
 
 	u32 dcp_icl_ua;
+	struct mutex fcc_lock;
+	int fcc_ua;
+	int charge_type;
 	bool hvdcp_rerun;
 
 	struct phy *usb_phy;
@@ -527,6 +533,7 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CHARGE_TYPES,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -1230,6 +1237,11 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_apsd_get_charger_type(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return smb_get_prop_charge_behaviour(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_TYPES:
+		mutex_lock(&chip->fcc_lock);
+		val->intval = chip->charge_type;
+		mutex_unlock(&chip->fcc_lock);
+		return 0;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -1282,6 +1294,42 @@ static int smb_set_charge_behaviour(struct smb_chip *chip, int behaviour)
 	return smb_set_usbin_suspend(chip, usb_susp);
 }
 
+/*
+ * Fast charges the battery at the fast charge current of the battery node,
+ * Standard at half of it, to charge slower and cooler. The JEITA compensation
+ * still takes its fixed amount off in the cool and warm ranges, so a Standard
+ * charge is slower than half there.
+ */
+static int smb_set_charge_type(struct smb_chip *chip, int type)
+{
+	int fcc_ua, rc;
+
+	mutex_lock(&chip->fcc_lock);
+	switch (type) {
+	case POWER_SUPPLY_CHARGE_TYPE_FAST:
+		fcc_ua = chip->fcc_ua;
+		break;
+	case POWER_SUPPLY_CHARGE_TYPE_STANDARD:
+		fcc_ua = chip->fcc_ua / 2;
+		break;
+	default:
+		rc = -EINVAL;
+		goto out;
+	}
+	if (!fcc_ua) {
+		rc = -EAGAIN;
+		goto out;
+	}
+
+	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+			  fcc_ua / CURRENT_SCALE_FACTOR);
+	if (!rc)
+		chip->charge_type = type;
+out:
+	mutex_unlock(&chip->fcc_lock);
+	return rc;
+}
+
 static int smb_set_property(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
@@ -1295,6 +1343,8 @@ static int smb_set_property(struct power_supply *psy,
 		return smb_set_current_limit(chip, val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return smb_set_charge_behaviour(chip, val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_TYPES:
+		return smb_set_charge_type(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -1308,6 +1358,7 @@ static int smb_property_is_writable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+	case POWER_SUPPLY_PROP_CHARGE_TYPES:
 		return 1;
 	default:
 		return 0;
@@ -1844,6 +1895,8 @@ static const struct power_supply_desc smb_psy_desc = {
 	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
 			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
 			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+	.charge_types = BIT(POWER_SUPPLY_CHARGE_TYPE_FAST) |
+			BIT(POWER_SUPPLY_CHARGE_TYPE_STANDARD),
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -2029,6 +2082,11 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return rc;
 
+	rc = devm_mutex_init(chip->dev, &chip->fcc_lock);
+	if (rc)
+		return rc;
+	chip->charge_type = POWER_SUPPLY_CHARGE_TYPE_FAST;
+
 	rc = devm_mutex_init(chip->dev, &chip->qc_lock);
 	if (rc)
 		return rc;
@@ -2213,8 +2271,10 @@ skip_float_voltage:
 	 * dynamically based on temperature reporting; until then the JEITA
 	 * hardware limits apply.
 	 */
-	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			  fcc_ua / CURRENT_SCALE_FACTOR);
+	mutex_lock(&chip->fcc_lock);
+	chip->fcc_ua = fcc_ua;
+	mutex_unlock(&chip->fcc_lock);
+	rc = smb_set_charge_type(chip, POWER_SUPPLY_CHARGE_TYPE_FAST);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't write fast charge current cfg");
