@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
+#include <linux/phy/phy.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -395,7 +396,28 @@
 #define OTG_SOFTSTART_POLLS				15
 /* ID pin debounce, the vendor driver's default "otg-deglitch-time-ms" */
 #define OTG_DEGLITCH_MS					50
+
+/* QC 2.0 through the USB PHY, see smb_qc_start() */
+#define QC_APSD_POLL_MS					100
+#define QC_APSD_POLLS					40
+/* An adapter goes into QC mode after 1.25 s of D+ at 0.6 V, D- low */
+#define QC_ENTER_MS					2000
+#define QC_9V_POLL_MS					100
+#define QC_9V_POLLS					30
+#define QC_9V_MIN_UV					7000000
+/* APSD rerun and the work after it, as for the plug-in interrupt */
+#define APSD_RERUN_MS					1500
 /* clang-format on */
+
+/* QC 2.0 through the USB PHY, see smb_qc_start() */
+enum smb_qc_state {
+	SMB_QC_IDLE,
+	SMB_QC_DETECT,		/* pulldowns on, APSD rerun: waiting for DCP */
+	SMB_QC_ENTER,		/* DCP: the adapter goes into QC mode */
+	SMB_QC_REQUEST,		/* 9 V requested */
+	SMB_QC_9V,		/* the adapter is at 9 V */
+	SMB_QC_FAILED,		/* nothing more until the next plug-in */
+};
 
 enum charger_status {
 	TRICKLE_CHARGE = 0,
@@ -439,6 +461,17 @@ struct smb_init_register {
  * @dcp_icl_ua:		Input current limit on a dedicated charger (DCP, QC)
  * @hvdcp_rerun:	QC detection was enabled at probe: run the detection
  *			again for a dedicated charger already plugged in
+ * @usb_phy:		USB 2.0 PHY of the connector, for QC 2.0 on ports that
+ *			bias the data lines, or NULL
+ * @usb_phy_on:		@usb_phy initialized by the driver, see smb_qc_phy()
+ * @qc_work:		Steps of the QC 2.0 handshake through @usb_phy
+ * @qc_lock:		Protects the QC fields below and HVDCP_EN
+ * @qc_state:		Step of the QC 2.0 handshake through @usb_phy
+ * @qc_polls:		APSD or VBUS polls left in SMB_QC_DETECT or SMB_QC_REQUEST
+ * @qc_done:		The driver is going away: start nothing
+ * @hvdcp_off:		HVDCP_EN cleared by the driver, see smb_qc_check()
+ * @apsd_fresh:		APSD ran again on free data lines since the last plug
+ *			event
  */
 struct smb_chip {
 	struct device *dev;
@@ -467,6 +500,16 @@ struct smb_chip {
 
 	u32 dcp_icl_ua;
 	bool hvdcp_rerun;
+
+	struct phy *usb_phy;
+	bool usb_phy_on;
+	struct delayed_work qc_work;
+	struct mutex qc_lock;
+	enum smb_qc_state qc_state;
+	unsigned int qc_polls;
+	bool qc_done;
+	bool hvdcp_off;
+	bool apsd_fresh;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -733,6 +776,292 @@ err:
 	dev_err(chip->dev, "Couldn't read the charger type: %d\n", rc);
 }
 
+static int smb_apsd_rerun(struct smb_chip *chip)
+{
+	return regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				  APSD_RERUN_BIT, APSD_RERUN_BIT);
+}
+
+/*
+ * The PHY is kept initialized while it holds the data lines. The USB
+ * controller exits it in system suspend, and unpowered, the PHY clamps the
+ * port's bias on D+ to about 0.6 V: next to a low D-, the QC 2.0 5 V request.
+ * A state the PHY did not take is given up. Called with qc_lock held.
+ */
+static int smb_qc_phy(struct smb_chip *chip, enum phy_usb_chg_state state)
+{
+	union phy_notify notify = { .usb_chg_state = state };
+	int rc;
+
+	if (state != PHY_USB_CHG_RELEASE && !chip->usb_phy_on) {
+		rc = phy_init(chip->usb_phy);
+		if (rc < 0)
+			return rc;
+		chip->usb_phy_on = true;
+	}
+
+	rc = phy_notify_state(chip->usb_phy, notify);
+	if (rc < 0 && state != PHY_USB_CHG_RELEASE) {
+		notify.usb_chg_state = PHY_USB_CHG_RELEASE;
+		phy_notify_state(chip->usb_phy, notify);
+	}
+
+	if (chip->usb_phy_on && (rc < 0 || state == PHY_USB_CHG_RELEASE)) {
+		phy_exit(chip->usb_phy);
+		chip->usb_phy_on = false;
+	}
+
+	return rc;
+}
+
+static int smb_hvdcp_enable(struct smb_chip *chip, bool enable)
+{
+	int rc;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
+				HVDCP_EN_BIT, enable ? HVDCP_EN_BIT : 0);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't %s QC detection: %d\n",
+			enable ? "enable" : "disable", rc);
+		return rc;
+	}
+	chip->hvdcp_off = !enable;
+
+	return 0;
+}
+
+/*
+ * The system stays awake while the handshake runs: a suspend in between gives
+ * the data lines back for its duration. Called with qc_lock held.
+ */
+static void smb_qc_set_state(struct smb_chip *chip, enum smb_qc_state state)
+{
+	switch (state) {
+	case SMB_QC_DETECT:
+	case SMB_QC_ENTER:
+	case SMB_QC_REQUEST:
+		pm_stay_awake(chip->dev);
+		break;
+	default:
+		pm_relax(chip->dev);
+		break;
+	}
+
+	chip->qc_state = state;
+}
+
+/*
+ * QC 2.0 on ports that bias D+ and D- (Apple or Samsung levels): APSD finds
+ * OCP there, or FLOAT while the adapter is in QC mode, as the PMIC's 0.6 V
+ * sources cannot pull the lines down, and no QC handshake can start. With the
+ * PHY's pulldowns, as on a host port, APSD finds the DCP short, and the PMIC's
+ * 0.6 V on D+ after it takes the adapter into QC mode. The PMIC's own QC
+ * detection stays off: its QC 3.0 check holds D- at 3.3 V, which next to the
+ * biased D+ is the 20 V request of a QC 2.0 class B adapter. The PHY asks for
+ * 9 V itself instead (D+ pulled up, D- at 0.6 V), so D- is never above 0.6 V.
+ *
+ * HVDCP_EN stays clear until the adapter goes: set with this DCP result
+ * latched, it starts the PMIC's QC detection on the biased lines at once.
+ * Called with qc_lock held.
+ */
+static void smb_qc_start(struct smb_chip *chip)
+{
+	int rc;
+
+	rc = smb_qc_phy(chip, PHY_USB_CHG_PULLDOWN);
+	if (rc < 0)
+		goto err;
+
+	rc = smb_hvdcp_enable(chip, false);
+	if (rc < 0)
+		goto err_release;
+
+	rc = smb_apsd_rerun(chip);
+	if (rc < 0)
+		goto err_release;
+
+	dev_dbg(chip->dev, "QC 2.0 through the USB PHY: detection\n");
+	smb_qc_set_state(chip, SMB_QC_DETECT);
+	chip->qc_polls = QC_APSD_POLLS;
+	mod_delayed_work(system_freezable_wq, &chip->qc_work,
+			 msecs_to_jiffies(QC_APSD_POLL_MS));
+	return;
+
+err_release:
+	smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+err:
+	dev_err(chip->dev, "Couldn't start QC 2.0 detection: %d\n", rc);
+	smb_qc_set_state(chip, SMB_QC_FAILED);
+}
+
+static void smb_qc_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     qc_work.work);
+	unsigned int stat;
+	int rc, uv;
+
+	mutex_lock(&chip->qc_lock);
+
+	switch (chip->qc_state) {
+	case SMB_QC_DETECT:
+		rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS,
+				 &stat);
+		if (rc < 0)
+			goto err;
+		if (!(stat & DCP_CHARGER_BIT)) {
+			if (--chip->qc_polls) {
+				mod_delayed_work(system_freezable_wq,
+						 &chip->qc_work,
+						 msecs_to_jiffies(QC_APSD_POLL_MS));
+				break;
+			}
+			/* Detect again without the pulldowns, for the ICL */
+			dev_info(chip->dev,
+				 "No DCP with the D+/D- pulldowns (APSD %#x)\n",
+				 stat);
+			smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+			smb_qc_set_state(chip, SMB_QC_FAILED);
+			smb_apsd_rerun(chip);
+			mod_delayed_work(system_percpu_wq,
+					 &chip->status_change_work,
+					 msecs_to_jiffies(APSD_RERUN_MS));
+			break;
+		}
+		smb_qc_set_state(chip, SMB_QC_ENTER);
+		mod_delayed_work(system_freezable_wq, &chip->qc_work,
+				 msecs_to_jiffies(QC_ENTER_MS));
+		break;
+
+	case SMB_QC_ENTER:
+		/* Refused by the PHY unless D+ reads high and D- low */
+		rc = smb_qc_phy(chip, PHY_USB_CHG_QC2_9V);
+		if (rc < 0)
+			goto err;
+		smb_qc_set_state(chip, SMB_QC_REQUEST);
+		chip->qc_polls = QC_9V_POLLS;
+		mod_delayed_work(system_freezable_wq, &chip->qc_work,
+				 msecs_to_jiffies(QC_9V_POLL_MS));
+		break;
+
+	case SMB_QC_REQUEST:
+		rc = iio_read_channel_processed(chip->usb_in_v_chan, &uv);
+		if (rc < 0)
+			goto err;
+		if (uv < QC_9V_MIN_UV) {
+			/* Mostly within 0.2 s, at times only after 1-2 s */
+			if (--chip->qc_polls) {
+				mod_delayed_work(system_freezable_wq,
+						 &chip->qc_work,
+						 msecs_to_jiffies(QC_9V_POLL_MS));
+				break;
+			}
+			dev_info(chip->dev,
+				 "Adapter at %d mV after the QC 2.0 9 V request\n",
+				 uv / 1000);
+			rc = -ENODEV;
+			goto err;
+		}
+		/*
+		 * No AICL restart: it would start low again and stay at
+		 * 0.6-0.8 A for up to 2 min; AICL follows VBUS by itself.
+		 */
+		dev_info(chip->dev, "QC 2.0 adapter at %d mV\n", uv / 1000);
+		smb_qc_set_state(chip, SMB_QC_9V);
+		power_supply_changed(chip->chg_psy);
+		break;
+
+	default:
+		break;
+	}
+
+	mutex_unlock(&chip->qc_lock);
+	return;
+
+err:
+	dev_dbg(chip->dev, "QC 2.0 through the USB PHY failed: %d\n", rc);
+	smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+	smb_qc_set_state(chip, SMB_QC_FAILED);
+	mutex_unlock(&chip->qc_lock);
+}
+
+/*
+ * After a charger type is known: start QC 2.0 through the PHY on a biased
+ * port, or set HVDCP_EN again where that cannot start the PMIC's QC
+ * detection on biased lines. The PMIC only starts it on a DCP result, and on
+ * a biased port APSD finds DCP only with the pulldowns. So with a DCP result
+ * latched, HVDCP_EN is set only after APSD ran again on the free lines.
+ */
+static void smb_qc_check(struct smb_chip *chip)
+{
+	unsigned int stat;
+	int rc;
+
+	if (!chip->usb_phy)
+		return;
+
+	mutex_lock(&chip->qc_lock);
+
+	if (chip->qc_done || chip->qc_state != SMB_QC_IDLE)
+		goto out;
+
+	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat);
+	if (rc < 0)
+		goto out;
+
+	if (stat & (OCP_CHARGER_BIT | FLOAT_CHARGER_BIT)) {
+		smb_qc_start(chip);
+	} else if (chip->hvdcp_off) {
+		if (!(stat & DCP_CHARGER_BIT)) {
+			smb_hvdcp_enable(chip, true);
+		} else if (!chip->apsd_fresh) {
+			dev_dbg(chip->dev, "DCP from before: rerun apsd\n");
+			chip->apsd_fresh = true;
+			smb_apsd_rerun(chip);
+			mod_delayed_work(system_percpu_wq,
+					 &chip->status_change_work,
+					 msecs_to_jiffies(APSD_RERUN_MS));
+		} else if (!smb_hvdcp_enable(chip, true)) {
+			dev_dbg(chip->dev, "DCP: rerun apsd for QC detection\n");
+			smb_apsd_rerun(chip);
+			mod_delayed_work(system_percpu_wq,
+					 &chip->status_change_work,
+					 msecs_to_jiffies(APSD_RERUN_MS));
+		}
+	}
+
+out:
+	mutex_unlock(&chip->qc_lock);
+}
+
+/*
+ * On each plug or unplug event: give the data lines back, and with VBUS gone
+ * set HVDCP_EN again, as no QC detection can start without it.
+ */
+static void smb_qc_reset(struct smb_chip *chip)
+{
+	unsigned int stat;
+	int rc;
+
+	if (!chip->usb_phy)
+		return;
+
+	mutex_lock(&chip->qc_lock);
+
+	if (chip->qc_state != SMB_QC_IDLE) {
+		smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+		smb_qc_set_state(chip, SMB_QC_IDLE);
+	}
+	chip->apsd_fresh = false;
+
+	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+	if (!rc && !(stat & USBIN_PLUGIN_RT_STS_BIT) && chip->hvdcp_off &&
+	    !chip->qc_done)
+		smb_hvdcp_enable(chip, true);
+
+	mutex_unlock(&chip->qc_lock);
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -793,13 +1122,19 @@ static void smb_status_change_work(struct work_struct *work)
 		chip->hvdcp_rerun = false;
 		if (charger_type == POWER_SUPPLY_USB_TYPE_DCP) {
 			dev_dbg(chip->dev, "rerun apsd for QC detection\n");
-			regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					   APSD_RERUN_BIT, APSD_RERUN_BIT);
+			mutex_lock(&chip->qc_lock);
+			chip->apsd_fresh = true;
+			mutex_unlock(&chip->qc_lock);
+			smb_apsd_rerun(chip);
 			schedule_delayed_work(&chip->status_change_work,
-					      msecs_to_jiffies(1500));
+					      msecs_to_jiffies(APSD_RERUN_MS));
+			goto out;
 		}
 	}
 
+	smb_qc_check(chip);
+
+out:
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -991,6 +1326,8 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
+
+	smb_qc_reset(chip);
 
 	power_supply_changed(chip->chg_psy);
 
@@ -1344,6 +1681,75 @@ static int smb_init_micro_usb_otg(struct smb_chip *chip)
 	return 0;
 }
 
+static void smb_qc_teardown(void *data)
+{
+	struct smb_chip *chip = data;
+	unsigned int stat;
+	int rc;
+
+	mutex_lock(&chip->qc_lock);
+	chip->qc_done = true;
+	mutex_unlock(&chip->qc_lock);
+
+	/* With qc_done set nothing queues the work again */
+	cancel_delayed_work_sync(&chip->qc_work);
+
+	mutex_lock(&chip->qc_lock);
+
+	if (chip->qc_state != SMB_QC_IDLE) {
+		smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+		smb_qc_set_state(chip, SMB_QC_IDLE);
+	}
+
+	/* HVDCP_EN again only without a DCP result from the pulldowns */
+	if (chip->hvdcp_off) {
+		smb_apsd_rerun(chip);
+		msleep(APSD_RERUN_MS);
+		rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS,
+				 &stat);
+		if (!rc && !(stat & DCP_CHARGER_BIT))
+			smb_hvdcp_enable(chip, true);
+		else
+			dev_warn(chip->dev, "QC detection left disabled\n");
+	}
+
+	mutex_unlock(&chip->qc_lock);
+}
+
+/*
+ * QC 2.0 through the USB PHY of the micro-USB connector (see smb_qc_start()),
+ * with the USB role under our control, as for the PMIC's QC detection.
+ */
+static int smb_init_qc(struct smb_chip *chip)
+{
+	int rc;
+
+	if (!chip->role_sw)
+		return 0;
+
+	chip->usb_phy = devm_phy_optional_get(chip->dev, NULL);
+	if (IS_ERR(chip->usb_phy))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_phy),
+				     "Couldn't get the USB PHY\n");
+	if (!chip->usb_phy)
+		return 0;
+
+	rc = smb_qc_phy(chip, PHY_USB_CHG_RELEASE);
+	if (rc == -EOPNOTSUPP) {
+		dev_info(chip->dev, "USB PHY without charger line states\n");
+		chip->usb_phy = NULL;
+		return 0;
+	}
+	if (rc < 0)
+		return dev_err_probe(chip->dev, rc,
+				     "Couldn't release the data lines\n");
+
+	INIT_DELAYED_WORK(&chip->qc_work, smb_qc_work);
+
+	/* Cancels the work */
+	return devm_add_action_or_reset(chip->dev, smb_qc_teardown, chip);
+}
+
 /*
  * Detect QC adapters on dedicated charger ports and let the charger raise
  * VBUS by itself (autonomous mode, as the vendor driver does in micro-USB
@@ -1353,12 +1759,39 @@ static int smb_init_micro_usb_otg(struct smb_chip *chip)
  */
 static int smb_init_hvdcp(struct smb_chip *chip)
 {
-	const u8 hvdcp = HVDCP_AUTH_ALG_EN_CFG_BIT |
-			 HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT | HVDCP_EN_BIT;
+	u8 hvdcp = HVDCP_AUTH_ALG_EN_CFG_BIT |
+		   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT | HVDCP_EN_BIT;
+	unsigned int stat;
 	int rc;
 
 	if (!chip->role_sw)
 		return 0;
+
+	/*
+	 * A DCP result may be latched from QC 2.0 through the PHY before (a
+	 * reload, a warm reboot): set HVDCP_EN once APSD ran again on the free
+	 * lines (see smb_qc_check()).
+	 */
+	if (chip->usb_phy) {
+		rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't read INT_RT_STS\n");
+		if (stat & USBIN_PLUGIN_RT_STS_BIT) {
+			rc = regmap_read(chip->regmap,
+					 chip->base + APSD_RESULT_STATUS,
+					 &stat);
+			if (rc < 0)
+				return dev_err_probe(chip->dev, rc,
+						     "Couldn't read the APSD result\n");
+			if (stat & DCP_CHARGER_BIT) {
+				rc = smb_hvdcp_enable(chip, false);
+				if (rc < 0)
+					return rc;
+				hvdcp &= ~HVDCP_EN_BIT;
+			}
+		}
+	}
 
 	rc = regmap_update_bits(chip->regmap,
 				chip->base + HVDCP_PULSE_COUNT_MAX,
@@ -1582,6 +2015,10 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return rc;
 
+	rc = devm_mutex_init(chip->dev, &chip->qc_lock);
+	if (rc)
+		return rc;
+
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
 		return dev_err_probe(chip->dev, -ENODEV,
@@ -1732,6 +2169,10 @@ skip_float_voltage:
 	}
 
 	rc = smb_init_micro_usb_otg(chip);
+	if (rc < 0)
+		return rc;
+
+	rc = smb_init_qc(chip);
 	if (rc < 0)
 		return rc;
 
