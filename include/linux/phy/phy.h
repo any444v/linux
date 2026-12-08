@@ -58,8 +58,28 @@ enum phy_ufs_state {
 	PHY_UFS_HIBERN8_EXIT,
 };
 
+/**
+ * enum phy_usb_chg_state - USB 2.0 data lines held for a charger
+ * @PHY_USB_CHG_RELEASE: lines left to the USB controller
+ * @PHY_USB_CHG_PULLDOWN: D+ and D- pulled down, as by a host port, for
+ *	charger detection on ports that bias the lines
+ * @PHY_USB_CHG_QC2_9V: D+ pulled up, D- at 0.6 V: the QC 2.0 request for
+ *	9 V. Only valid with the adapter in QC mode; the PHY refuses it unless
+ *	D+ reads high and D- low with the pull-up on, as D- at 0.6 V on a low
+ *	D+ asks for 12 V.
+ *
+ * The PHY keeps the state across phy_exit() and phy_init(), and applies it
+ * again on each phy_init().
+ */
+enum phy_usb_chg_state {
+	PHY_USB_CHG_RELEASE,
+	PHY_USB_CHG_PULLDOWN,
+	PHY_USB_CHG_QC2_9V,
+};
+
 union phy_notify {
 	enum phy_ufs_state ufs_state;
+	enum phy_usb_chg_state usb_chg_state;
 };
 
 /**
