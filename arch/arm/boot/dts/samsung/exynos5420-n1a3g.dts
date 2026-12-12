@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung's Exynos5420 Galaxy Note 10.1 (2014) 3G board device tree source
+ *
+ * The 3G board (SM-P601, lt033g) is the WiFi board plus an Intel XMM modem
+ * connected over HSIC (the vendor kernel drives it with its xmm626x
+ * modem_if driver). Mainline has no driver for the
+ * Samsung IPC modem link yet, so the modem is left powered off.
+ * Modem GPIOs from the vendor kernel, for later use:
+ *   gpg0-4 CP_PMU_RST, gpg1-0 IPC_SLAVE_WAKEUP, gpg1-3 SUSPEND_REQUEST_HSIC,
+ *   gpg1-4 CP_ON, gpg1-6 AP_DUMP_INT, gpg1-7 ACTIVE_STATE_HSIC,
+ *   gpe0-7 PDA_ACTIVE, gpx2-6 CP_DUMP_INT, gpx2-7 HSPA_ACTIVE.
+ */
+
+/dts-v1/;
+#include "exynos5420-n1a-common.dtsi"
+
+/ {
+	model = "Samsung Galaxy Note 10.1 (2014) 3G based on Exynos5420";
+	compatible = "samsung,n1a3g", "samsung,exynos5420", \
+			"samsung,exynos5";
+};
